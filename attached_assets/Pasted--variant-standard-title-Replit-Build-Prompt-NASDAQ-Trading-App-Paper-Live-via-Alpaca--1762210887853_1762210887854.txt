@@ -1,0 +1,215 @@
+```{"variant":"standard","title":"Replit Build Prompt: NASDAQ Trading App (Paper + Live via Alpaca)","id":"57192"}
+You are Replit’s build agent. Create a secure, production-ready web app that makes it easy to BUY and TRADE NASDAQ stocks, starting with PAPER TRADING by default and supporting LIVE trading via a regulated brokerage API (Alpaca Markets). Prioritize security, correctness, and compliance UX (disclaimers, confirmations). Ship a clean, responsive UI with light/dark toggle.
+
+NAME: NASDAQ Now — Simple Stock Trading
+STACK:
+- Frontend: React + Vite + TypeScript + TailwindCSS, shadcn/ui, React Router, Recharts for charts, Framer Motion micro-animations.
+- Backend: Node.js + TypeScript + Express (or Fastify), Zod for schema validation, Prisma ORM, PostgreSQL (use a local Postgres or connect to Supabase/Neon via env vars).
+- Auth: NextAuth-like flow implemented in Express (passport.js) with username/password + OAuth (Google) + WebAuthn passkeys. Sessions via HTTP-only, secure cookies + short-lived JWTs for API calls. 2FA via TOTP (otplib).
+- Realtime: WebSockets (socket.io) for live quotes, order fills, and alerts.
+- Queue: BullMQ (Redis) for background jobs (price alerts, compliance logs, news polling).
+- Logging/Monitoring: pino logger, Sentry SDK.
+- Storage: Postgres for app data; Redis for caching quotes and rate limiting.
+- Secrets: Use Replit Secrets for all credentials. NEVER hardcode keys.
+
+BROKERAGE & DATA INTEGRATIONS (primary choices with fallbacks):
+- Trading (paper + live): Alpaca Markets (Orders, Positions, Account, Portfolio History, Activities).
+- Market Data (realtime + historical): Polygon.io (Level 1 quotes, aggregates, news), IEX Cloud (fallback), Finnhub (news fallback).
+- Bank linking (optional for deposits simulation): Plaid (sandbox). For LIVE mode, only show wiring/ACH instructions—no custody handled directly by us; account cash lives at the broker.
+- Payments/Subscriptions: Stripe (SaaS tiers).
+- Email/OTP: SendGrid or Mailgun.
+- Crash/Error: Sentry.
+
+CORE USER FLOWS (deliver all screens + endpoints):
+1) Onboarding & KYC
+   - Sign up/login (email+password, Google OAuth, passkey).
+   - Verify email (magic link) + 2FA TOTP setup.
+   - KYC (Paper mode: mock form stored locally. Live mode: redirect/SDK to Alpaca broker onboarding if required).
+   - Risk/Pattern Day Trader (PDT) disclaimer modal (must accept).
+   - FINRA/SEC risk disclosure banner. Non-advisory disclaimer.
+
+2) Dashboard (Home)
+   - Portfolio value, buying power, cash, day P/L, total P/L.
+   - Positions table (symbol, qty, avg price, last, day change %, unrealized P/L, total P/L).
+   - Orders widget (open, filled, partial, canceled) with modify/cancel for open orders.
+   - Light/Dark toggle persistent in user profile.
+
+3) Search & Symbol Details
+   - Symbol search with autosuggest (NASDAQ-only filter).
+   - Symbol page with: realtime quote, 1D/5D/1M/6M/1Y/MAX charts, OHLC, volume, market cap, news list, earnings dates, corporate actions.
+   - Order ticket with supported types: market, limit, stop, stop-limit, trailing-stop; time-in-force: DAY, GTC; extended-hours toggle (if supported); fractional shares toggle (if broker supports); short-sell prevention check.
+   - Buying power & risk checks before submit (client + server).
+   - Estimate: cost, fees (if any), slippage warning in volatile times.
+
+4) Orders
+   - Place order -> confirmation modal with “Are you sure?” and prominent risk note.
+   - View order book (user’s orders by status).
+   - Modify price/qty for limit orders; cancel open orders.
+   - Server validates: symbol tradability, market hours, user risk limits, rate limits, and idempotency key per order.
+
+5) Watchlists & Alerts
+   - Create multiple watchlists; add/remove symbols with drag & drop.
+   - Price alerts (cross above/below), % change alerts, and earnings alerts.
+   - Delivery: in-app notifications, email, and optional Slack/Discord webhooks (via Zapier/Make/n8n).
+
+6) Activity & Reports
+   - Trades, transfers (paper), dividends, corporate actions (where available).
+   - Export CSV for tax/records (date range, realized P/L, fees, wash sale note placeholder).
+
+7) Settings
+   - Profile & security: change password, rotate 2FA, add passkeys, session management, device list, login alerts, IP/blocklist, API key for programmatic access (scoped tokens).
+   - Broker mode: PAPER (default) vs LIVE (requires additional confirmations and broker KYC complete).
+   - Notifications: channels and thresholds.
+   - Billing: Stripe customer portal, change plan, invoices.
+   - Danger zone: delete account (GDPR-style erasure), export data.
+
+8) Admin (role: admin)
+   - User list, KYC states, risk flags (PDT risky behavior), audit logs, abuse/rate-limit dashboard.
+   - Feature flags, plan management, global announcements.
+   - System health metrics: queues, quote latency, error rates.
+
+SAA S & MONETIZATION
+- Free tier: Paper trading only, delayed quotes (15min), limited alerts (3), one watchlist.
+- Pro tier ($19/mo): realtime quotes, unlimited watchlists, 50 alerts, advanced charts, priority websockets.
+- Trader tier ($49/mo): Level 1/aggregates, extended-hours orders, advanced risk controls, export automation, priority support.
+- Team tier: custom seats, SSO (Google Workspace), audit exports.
+- Stripe checkout + customer portal. Prorations on plan change. Webhooks to grant features immediately.
+
+DATABASE SCHEMA (Prisma, summarize but implement full models/migrations):
+- User(id, email, name, password_hash, twofa_secret, passkeys[], role, createdAt)
+- Session(id, userId, device, ip, expiresAt)
+- BrokerageProfile(id, userId, mode: 'PAPER'|'LIVE', alpaca_account_id, kyc_status, accepted_disclaimers[], pdt_flag)
+- PortfolioSnapshot(id, userId, dt, equity, cash, pnl_day, pnl_total)
+- Position(id, userId, symbol, qty, avg_price, updatedAt)
+- Order(id, userId, client_order_id, symbol, side, type, tif, qty, notional, limit_price, stop_price, trail, status, submittedAt, filledAt, avg_fill_price, extended_hours, lastUpdate)
+- Watchlist(id, userId, name); WatchlistItem(id, watchlistId, symbol, rank)
+- Alert(id, userId, symbol, rule_type, threshold, direction, channel, active)
+- Activity(id, userId, type, symbol, qty, price, ts, meta)
+- ApiToken(id, userId, token_hash, scopes[], createdAt, lastUsedAt)
+- Plan & Subscription tables with Stripe ids
+- AuditLog(id, userId, action, target, ip, userAgent, ts, meta)
+
+API ROUTES (all type-safe with Zod; return proper errors):
+- Auth: /auth/register, /auth/login, /auth/logout, /auth/2fa/setup, /auth/2fa/verify, /auth/passkey/register, /auth/passkey/verify
+- User: /me, /me/security/sessions, /me/tokens (CRUD), /me/notifications
+- Brokerage: /broker/switch (paper/live), /broker/account, /broker/positions, /broker/orders (CRUD), /broker/activities, /broker/portfolio
+- Market Data: /market/search?q=, /market/quote/:symbol, /market/chart/:symbol?range=, /market/news/:symbol
+- Watchlists: /watchlists (CRUD), /watchlists/:id/items (CRUD)
+- Alerts: /alerts (CRUD); WebSocket channels for real-time triggers
+- Reports: /reports/trades.csv?from=&to=; /reports/pnl.csv
+- Admin: /admin/* (protect with role + IP allowlist)
+
+FRONTEND PAGES (build all with shadcn/ui; mobile-first):
+- / (dashboard), /login, /register, /onboarding/kyc, /disclosures
+- /symbol/:ticker (quote, chart, order ticket, news, fundamentals)
+- /orders, /positions, /watchlists, /alerts
+- /activity, /reports
+- /settings (profile, security, notifications, billing, broker-mode)
+- /admin (users, logs, system)
+- Global components: Navbar with account menu + mode switch (PAPER/LIVE), light/dark toggle saved to profile, toast notifications, confirmation modals, error boundaries.
+
+CHARTS
+- Use Recharts for candlestick/line/volume overlays. Tooltips, crosshair, pre/post-market shading. Range selector buttons.
+
+MARKET HOURS & RISK GUARDRAILS
+- Server-side validator for market hours, holidays (NYSE/NASDAQ), and extended-hours availability before accepting orders.
+- Enforce min notional and max leverage according to brokerage limits.
+- PDT awareness: when >3 day trades in 5 business days and equity < $25k, warn and soft-block in LIVE (honor broker rules).
+- Volatility guard: if spread > X% or halt status flagged from data provider, require explicit user confirmation.
+
+SECURITY HARDENING
+- HTTPS only; HSTS, secure/HttpOnly cookies, CSRF on non-API routes.
+- Helmet, CORS strict, CSP (report-only first), xss-clean, rate limiting per IP + user + route.
+- Password hashing with argon2id; force strong passwords. Device/session management + remote logout. Login anomaly detection.
+- WebAuthn passkeys, TOTP 2FA, email OTP fallback.
+- Input validation everywhere (Zod) + parameterized queries via Prisma.
+- Secrets managed via env. Rotateable API tokens for programmatic access.
+- Audit logs for every order lifecycle event and security settings change.
+- Sentry for exceptions and performance. Pino+Redact for logs (remove PII).
+
+TESTING & QA
+- Unit tests (Vitest/Jest) for order validation, PDT logic, alert triggers.
+- Integration tests for API routes (Supertest).
+- E2E tests (Playwright) for major flows: register→verify→paper trade→modify→cancel→export CSV→upgrade plan→realtime stream.
+- Seed script: creates demo users, watchlists, and a sample portfolio.
+
+AUTOMATIONS (optional but build webhooks & toggles):
+- Zapier/Make/n8n webhooks to Slack/Discord for filled orders, large P/L swings, and billing events (Stripe).
+- Daily email digest of portfolio P/L; weekly report with CSV attachment.
+- Google Sheets export of trades via webhook.
+
+ENV VARS / API KEYS (create .env.sample and load from Replit Secrets):
+- DATABASE_URL=postgres://...
+- REDIS_URL=redis://...
+- SESSION_SECRET=...
+- JWT_SECRET=...
+- SENTRY_DSN=...
+- STRIPE_PUBLIC_KEY=...
+- STRIPE_SECRET_KEY=...
+- ALPACA_API_KEY_ID=...
+- ALPACA_API_SECRET_KEY=...
+- ALPACA_PAPER_BASE_URL=https://paper-api.alpaca.markets
+- POLYGON_API_KEY=...
+- IEX_CLOUD_API_KEY=... (optional)
+- FINNHUB_API_KEY=... (optional)
+- PLAID_CLIENT_ID=... (optional)
+- PLAID_SECRET=... (optional)
+- SENDGRID_API_KEY=... (or MAILGUN_API_KEY=...)
+- OAUTH_GOOGLE_CLIENT_ID=...
+- OAUTH_GOOGLE_CLIENT_SECRET=...
+
+TEST CREDENTIALS (seed these; use PAPER mode by default):
+- Email: test@nasdaqnow.app
+- Password: DemoPass!234
+- 2FA TOTP Secret: seed and display QR on first login in dev mode
+- Passkey: allow registration in dev
+- Stripe test card: 4242 4242 4242 4242, any future exp, any CVC, any ZIP
+- Alpaca Paper API: use env placeholders and in seed script set to demo vars
+- Plaid Sandbox: institution “Platypus Bank” with standard sandbox creds
+
+UX & COPY REQUIREMENTS
+- Prominent “PAPER TRADING” badge when paper mode is active; red “LIVE” badge when live mode is on, with a two-step confirmation.
+- Disclaimers at signup and before first order: “Not investment advice. Trading involves risk. You may lose money.”
+- Surface fees and limitations clearly; show latency indicator for quote freshness.
+
+BUILD TASKS (implement end-to-end):
+1) Scaffold repo with pnpm workspaces: apps/web (React) and apps/api (Express), packages/shared (types).
+2) Configure Prisma schema & migrations; seed script with demo data.
+3) Implement auth (email+password, Google OAuth), 2FA, WebAuthn, sessions, CSRF, rate limits.
+4) Integrate Alpaca (paper first), Polygon (quotes/agg), Finnhub news. Add data caching & backoff.
+5) Implement order lifecycle; idempotency keys; websocket updates (fills, positions, P/L).
+6) Build all UI pages and components listed; ensure mobile-friendly layouts.
+7) Add Stripe billing and feature gating middleware.
+8) Add alerts engine + delivery via email and optional webhooks.
+9) Admin console with role checks + IP allowlist.
+10) Testing suite (unit/integration/E2E), GitHub Actions CI (if applicable on Replit) and a “Run Full Test” npm script.
+11) Security audit checklist pass (OWASP ASVS-lite) + Sentry + pino logs + CSP report-only.
+12) Ship a single-click seed-and-run command in README: `pnpm i && pnpm db:migrate && pnpm db:seed && pnpm dev`.
+
+SCRIPTS
+- web: dev/build/preview
+- api: dev/start
+- shared: build
+- root: db:migrate, db:seed, test:unit, test:int, test:e2e, dev (concurrently start web+api)
+
+ACCEPTANCE CRITERIA
+- I can register, verify, enable 2FA, and log in with passkey fallback.
+- I can toggle theme (light/dark) and it persists.
+- PAPER: I can search AAPL, view chart and news, place a limit buy, see it open, modify it, see it fill (simulate), and view updated positions and P/L in realtime.
+- I can create alerts that trigger via websocket and email.
+- I can export my trades to CSV.
+- I can upgrade with Stripe and immediately get realtime quotes & more alerts.
+- LIVE: When I toggle to LIVE, app enforces all confirmations and uses my LIVE Alpaca keys; PDT warnings appear if applicable.
+- Admin can view users, logs, and system health; all security features enabled.
+
+README
+- Include setup steps, env var list, and how to obtain test keys (Alpaca paper, Polygon, Stripe, Plaid sandbox).
+- Compliance/disclaimer notes; explain PAPER vs LIVE implications and broker custody.
+
+IMPORTANT NOTES
+- Default to PAPER trading for safety. LIVE trading must be opt-in with explicit confirmations.
+- Never store plain credentials or API responses with PII in logs.
+- Ensure accessibility (ARIA labels, keyboard nav) and internationalization readiness.
+
+Don’t stop until all buttons, links, and functionality of the app is complete by testing and fixing all necessary functions and operations before stopping operation and asking for input from me.
+```
