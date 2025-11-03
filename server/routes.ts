@@ -13,6 +13,7 @@ import {
   calculateEstimatedCost, 
   validateBuyingPower 
 } from "./alpaca";
+import { createPolygonClient } from "./polygon";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   // Setup authentication middleware
@@ -447,21 +448,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.json([]);
       }
 
-      // Mock search results - in production, this would call Polygon.io
-      const mockResults = [
-        { symbol: "AAPL", name: "Apple Inc.", type: "CS" },
-        { symbol: "MSFT", name: "Microsoft Corporation", type: "CS" },
-        { symbol: "GOOGL", name: "Alphabet Inc. Class A", type: "CS" },
-        { symbol: "AMZN", name: "Amazon.com Inc.", type: "CS" },
-        { symbol: "NVDA", name: "NVIDIA Corporation", type: "CS" },
-        { symbol: "TSLA", name: "Tesla, Inc.", type: "CS" },
-        { symbol: "META", name: "Meta Platforms Inc.", type: "CS" },
-        { symbol: "NFLX", name: "Netflix Inc.", type: "CS" },
-        { symbol: "AMD", name: "Advanced Micro Devices, Inc.", type: "CS" },
-        { symbol: "INTC", name: "Intel Corporation", type: "CS" },
-      ].filter((s) => s.symbol.includes(query) || s.name.toUpperCase().includes(query));
+      const polygon = createPolygonClient();
 
-      res.json(mockResults);
+      if (!polygon) {
+        // Fallback to mock data if Polygon API key not available
+        const mockResults = [
+          { symbol: "AAPL", name: "Apple Inc.", type: "CS" },
+          { symbol: "MSFT", name: "Microsoft Corporation", type: "CS" },
+          { symbol: "GOOGL", name: "Alphabet Inc. Class A", type: "CS" },
+          { symbol: "AMZN", name: "Amazon.com Inc.", type: "CS" },
+          { symbol: "NVDA", name: "NVIDIA Corporation", type: "CS" },
+          { symbol: "TSLA", name: "Tesla, Inc.", type: "CS" },
+          { symbol: "META", name: "Meta Platforms Inc.", type: "CS" },
+          { symbol: "NFLX", name: "Netflix Inc.", type: "CS" },
+          { symbol: "AMD", name: "Advanced Micro Devices, Inc.", type: "CS" },
+          { symbol: "INTC", name: "Intel Corporation", type: "CS" },
+        ].filter((s) => s.symbol.includes(query) || s.name.toUpperCase().includes(query));
+        return res.json(mockResults);
+      }
+
+      const results = await polygon.searchSymbols(query);
+      res.json(results);
     } catch (error) {
       console.error("Error searching symbols:", error);
       res.status(500).json({ message: "Failed to search symbols" });
@@ -472,25 +479,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/market/quote/:symbol", isAuthenticated, async (req: any, res) => {
     try {
       const { symbol } = req.params;
+      const polygon = createPolygonClient();
 
-      // Mock quote data - in production, this would call Polygon.io
-      const mockQuote = {
-        symbol: symbol.toUpperCase(),
-        name: `${symbol.toUpperCase()} Inc.`,
-        price: 150.25 + Math.random() * 50,
-        change: (Math.random() - 0.5) * 10,
-        change_percent: (Math.random() - 0.5) * 5,
-        open: 145.50 + Math.random() * 50,
-        high: 155.75 + Math.random() * 50,
-        low: 144.25 + Math.random() * 50,
-        volume: Math.floor(Math.random() * 10000000) + 1000000,
-        last: 150.25 + Math.random() * 50,
-      };
+      if (!polygon) {
+        // Fallback to mock data
+        const mockQuote = {
+          symbol: symbol.toUpperCase(),
+          name: `${symbol.toUpperCase()} Inc.`,
+          price: 150.25 + Math.random() * 50,
+          change: (Math.random() - 0.5) * 10,
+          change_percent: (Math.random() - 0.5) * 5,
+          open: 145.50 + Math.random() * 50,
+          high: 155.75 + Math.random() * 50,
+          low: 144.25 + Math.random() * 50,
+          volume: Math.floor(Math.random() * 10000000) + 1000000,
+          last: 150.25 + Math.random() * 50,
+        };
+        return res.json(mockQuote);
+      }
 
-      res.json(mockQuote);
-    } catch (error) {
+      const quote = await polygon.getQuote(symbol.toUpperCase());
+      res.json(quote);
+    } catch (error: any) {
       console.error("Error fetching quote:", error);
-      res.status(500).json({ message: "Failed to fetch quote" });
+      res.status(500).json({ message: error.message || "Failed to fetch quote" });
     }
   });
 
@@ -510,16 +522,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
-      const quotes: Record<string, any> = {};
-      symbols.forEach((symbol) => {
-        quotes[symbol] = {
-          symbol,
-          price: 150 + Math.random() * 50,
-          change: (Math.random() - 0.5) * 10,
-          change_percent: (Math.random() - 0.5) * 5,
-        };
-      });
+      const polygon = createPolygonClient();
 
+      if (!polygon) {
+        // Fallback to mock data
+        const quotes: Record<string, any> = {};
+        symbols.forEach((symbol) => {
+          quotes[symbol] = {
+            symbol,
+            price: 150 + Math.random() * 50,
+            change: (Math.random() - 0.5) * 10,
+            change_percent: (Math.random() - 0.5) * 5,
+          };
+        });
+        return res.json(quotes);
+      }
+
+      const quotes = await polygon.getBatchQuotes(symbols);
       res.json(quotes);
     } catch (error) {
       console.error("Error fetching quotes:", error);
@@ -532,28 +551,33 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { symbol } = req.params;
       const timeRange = req.query.timeRange || "1D";
+      const polygon = createPolygonClient();
 
-      // Generate mock chart data - in production, this would call Polygon.io
-      const dataPoints = timeRange === "1D" ? 78 : timeRange === "5D" ? 390 : 30;
-      const basePrice = 150;
-      let currentPrice = basePrice;
+      if (!polygon) {
+        // Fallback to mock data
+        const dataPoints = timeRange === "1D" ? 78 : timeRange === "5D" ? 390 : 30;
+        const basePrice = 150;
+        let currentPrice = basePrice;
 
-      const chartData = Array.from({ length: dataPoints }, (_, i) => {
-        currentPrice += (Math.random() - 0.5) * 2;
-        return {
-          timestamp: new Date(Date.now() - (dataPoints - i) * 3600000).toISOString().split("T")[0],
-          close: currentPrice,
-          open: currentPrice + (Math.random() - 0.5),
-          high: currentPrice + Math.random() * 2,
-          low: currentPrice - Math.random() * 2,
-          volume: Math.floor(Math.random() * 1000000),
-        };
-      });
+        const chartData = Array.from({ length: dataPoints }, (_, i) => {
+          currentPrice += (Math.random() - 0.5) * 2;
+          return {
+            timestamp: new Date(Date.now() - (dataPoints - i) * 3600000).toISOString().split("T")[0],
+            close: currentPrice,
+            open: currentPrice + (Math.random() - 0.5),
+            high: currentPrice + Math.random() * 2,
+            low: currentPrice - Math.random() * 2,
+            volume: Math.floor(Math.random() * 1000000),
+          };
+        });
+        return res.json(chartData);
+      }
 
+      const chartData = await polygon.getBars(symbol.toUpperCase(), timeRange);
       res.json(chartData);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error fetching chart:", error);
-      res.status(500).json({ message: "Failed to fetch chart" });
+      res.status(500).json({ message: error.message || "Failed to fetch chart" });
     }
   });
 
@@ -561,30 +585,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/market/news/:symbol", isAuthenticated, async (req: any, res) => {
     try {
       const { symbol } = req.params;
+      const polygon = createPolygonClient();
 
-      // Mock news data - in production, this would call Polygon.io or a news API
-      const mockNews = [
-        {
-          title: `${symbol} Reports Strong Quarterly Earnings`,
-          summary: `${symbol} exceeded analyst expectations with strong revenue growth.`,
-          source: "Financial Times",
-          published_at: new Date(Date.now() - 3600000).toISOString(),
-        },
-        {
-          title: `Analysts Upgrade ${symbol} Price Target`,
-          summary: `Multiple analysts have raised their price targets for ${symbol} stock.`,
-          source: "Bloomberg",
-          published_at: new Date(Date.now() - 7200000).toISOString(),
-        },
-        {
-          title: `${symbol} Announces New Product Launch`,
-          summary: `${symbol} unveiled its latest innovation at a press conference today.`,
-          source: "TechCrunch",
-          published_at: new Date(Date.now() - 86400000).toISOString(),
-        },
-      ];
+      if (!polygon) {
+        // Fallback to mock news data
+        const mockNews = [
+          {
+            title: `${symbol} Reports Strong Quarterly Earnings`,
+            summary: `${symbol} exceeded analyst expectations with strong revenue growth.`,
+            source: "Financial Times",
+            published_at: new Date(Date.now() - 3600000).toISOString(),
+          },
+          {
+            title: `Analysts Upgrade ${symbol} Price Target`,
+            summary: `Multiple analysts have raised their price targets for ${symbol} stock.`,
+            source: "Bloomberg",
+            published_at: new Date(Date.now() - 7200000).toISOString(),
+          },
+          {
+            title: `${symbol} Announces New Product Launch`,
+            summary: `${symbol} unveiled its latest innovation at a press conference today.`,
+            source: "TechCrunch",
+            published_at: new Date(Date.now() - 86400000).toISOString(),
+          },
+        ];
+        return res.json(mockNews);
+      }
 
-      res.json(mockNews);
+      const news = await polygon.getNews(symbol.toUpperCase(), 10);
+      res.json(news);
     } catch (error) {
       console.error("Error fetching news:", error);
       res.status(500).json({ message: "Failed to fetch news" });
