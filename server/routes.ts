@@ -6,6 +6,13 @@ import { storage } from "./storage";
 import { setupAuth, isAuthenticated } from "./replitAuth";
 import { insertOrderSchema, insertWatchlistSchema, insertWatchlistItemSchema, insertAlertSchema } from "@shared/schema";
 import { z } from "zod";
+import { 
+  createAlpacaClient, 
+  isMarketOpen, 
+  validateOrderQuantity, 
+  calculateEstimatedCost, 
+  validateBuyingPower 
+} from "./alpaca";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   // Setup authentication middleware
@@ -42,7 +49,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // BROKER/ALPACA ROUTES (Paper Trading)
   // ============================================================================
 
-  // Get account information (mocked for paper trading)
+  // Get account information (from Alpaca API)
   app.get("/api/broker/account", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user.claims.sub;
@@ -57,37 +64,45 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
-      // Return mock paper trading account data
-      const mockAccount = {
-        id: profile.alpacaAccountId || `paper-${userId}`,
-        account_number: profile.alpacaAccountId || `PA${Date.now()}`,
-        status: "ACTIVE",
-        currency: "USD",
-        buying_power: "100000.00",
-        cash: "100000.00",
-        portfolio_value: "100000.00",
-        pattern_day_trader: profile.pdtFlag,
-        trading_blocked: false,
-        transfers_blocked: false,
-        account_blocked: false,
-        created_at: profile.createdAt,
-        trade_suspended_by_user: false,
-        multiplier: "4",
-        shorting_enabled: true,
-        equity: "100000.00",
-        last_equity: "100000.00",
-        long_market_value: "0.00",
-        short_market_value: "0.00",
-        initial_margin: "0.00",
-        maintenance_margin: "0.00",
-        last_maintenance_margin: "0.00",
-        sma: "0.00",
-        daytrade_count: 0,
-        equity_change: "0.00",
-        equity_change_percent: "0.00",
-      };
+      const isPaper = profile.mode === "PAPER";
+      const alpaca = createAlpacaClient(isPaper);
 
-      res.json(mockAccount);
+      if (!alpaca) {
+        // Fallback to mock data if API keys not configured
+        const mockAccount = {
+          id: profile.alpacaAccountId || `paper-${userId}`,
+          account_number: profile.alpacaAccountId || `PA${Date.now()}`,
+          status: "ACTIVE",
+          currency: "USD",
+          buying_power: "100000.00",
+          cash: "100000.00",
+          portfolio_value: "100000.00",
+          pattern_day_trader: profile.pdtFlag,
+          trading_blocked: false,
+          transfers_blocked: false,
+          account_blocked: false,
+          created_at: profile.createdAt,
+          trade_suspended_by_user: false,
+          multiplier: "4",
+          shorting_enabled: true,
+          equity: "100000.00",
+          last_equity: "100000.00",
+          long_market_value: "0.00",
+          short_market_value: "0.00",
+          initial_margin: "0.00",
+          maintenance_margin: "0.00",
+          last_maintenance_margin: "0.00",
+          sma: "0.00",
+          daytrade_count: 0,
+          equity_change: "0.00",
+          equity_change_percent: "0.00",
+        };
+        return res.json(mockAccount);
+      }
+
+      // Get real account data from Alpaca
+      const account = await alpaca.getAccount();
+      res.json(account);
     } catch (error) {
       console.error("Error fetching account:", error);
       res.status(500).json({ message: "Failed to fetch account" });
@@ -98,6 +113,46 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/broker/positions", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user.claims.sub;
+      const profile = await storage.getBrokerageProfile(userId);
+      const isPaper = profile?.mode === "PAPER";
+      const alpaca = createAlpacaClient(isPaper);
+
+      if (!alpaca) {
+        // Fallback to database positions if API not available
+        const positions = await storage.getPositions(userId);
+        return res.json(positions);
+      }
+
+      // Get real positions from Alpaca and sync to database
+      const alpacaPositions = await alpaca.getPositions();
+      
+      // Get current database positions to identify closed ones
+      const dbPositions = await storage.getPositions(userId);
+      const alpacaSymbols = new Set(alpacaPositions.map((p: any) => p.symbol));
+      
+      // Remove closed positions from database
+      for (const dbPos of dbPositions) {
+        if (!alpacaSymbols.has(dbPos.symbol)) {
+          await storage.deletePosition(dbPos.id);
+        }
+      }
+      
+      // Sync active positions to our database
+      for (const pos of alpacaPositions) {
+        await storage.upsertPosition({
+          userId,
+          symbol: pos.symbol,
+          qty: pos.qty,
+          avgEntryPrice: pos.avg_entry_price,
+          currentPrice: pos.current_price,
+          marketValue: pos.market_value,
+          costBasis: pos.cost_basis,
+          unrealizedPl: pos.unrealized_pl,
+          unrealizedPlPercent: pos.unrealized_plpc,
+          side: pos.side,
+        });
+      }
+
       const positions = await storage.getPositions(userId);
       res.json(positions);
     } catch (error) {
@@ -110,6 +165,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/broker/orders", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user.claims.sub;
+      const profile = await storage.getBrokerageProfile(userId);
+      const isPaper = profile?.mode === "PAPER";
+      const alpaca = createAlpacaClient(isPaper);
+
+      if (!alpaca) {
+        // Fallback to database orders if API not available
+        const orders = await storage.getOrders(userId);
+        return res.json(orders);
+      }
+
+      // Get real orders from Alpaca and sync to database
+      const alpacaOrders = await alpaca.getOrders({ status: "all", limit: 100 });
+      
+      // Sync orders to our database
+      for (const order of alpacaOrders) {
+        await storage.upsertOrder({
+          userId,
+          alpacaOrderId: order.id,
+          symbol: order.symbol,
+          qty: order.qty ? parseFloat(order.qty) : null,
+          notional: order.notional || null,
+          side: order.side,
+          type: order.type,
+          timeInForce: order.time_in_force,
+          limitPrice: order.limit_price || null,
+          stopPrice: order.stop_price || null,
+          status: order.status,
+          filledQty: order.filled_qty ? parseFloat(order.filled_qty) : null,
+          filledAvgPrice: order.filled_avg_price || null,
+          submittedAt: new Date(order.submitted_at),
+          filledAt: order.filled_at ? new Date(order.filled_at) : null,
+          canceledAt: order.canceled_at ? new Date(order.canceled_at) : null,
+          failedAt: order.failed_at ? new Date(order.failed_at) : null,
+        });
+      }
+
       const orders = await storage.getOrders(userId);
       res.json(orders);
     } catch (error) {
@@ -122,13 +213,160 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/broker/orders", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user.claims.sub;
+      const profile = await storage.getBrokerageProfile(userId);
+      const isPaper = profile?.mode === "PAPER";
+      const alpaca = createAlpacaClient(isPaper);
+
+      // Validate order data
       const orderData = insertOrderSchema.parse({
         ...req.body,
         userId,
-        status: "accepted",
+        status: "pending_new",
       });
 
-      const order = await storage.createOrder(orderData);
+      if (!alpaca) {
+        // Fallback to database-only order if API not available
+        const order = await storage.createOrder({
+          ...orderData,
+          status: "accepted",
+        });
+
+        await storage.createActivity({
+          userId,
+          type: "trade",
+          symbol: order.symbol,
+          qty: order.qty?.toString(),
+          price: order.limitPrice || "0",
+          side: order.side,
+          description: `${order.side === "buy" ? "Bought" : "Sold"} ${order.qty} shares of ${order.symbol}`,
+        });
+
+        return res.json(order);
+      }
+
+      // Validate order quantity
+      if (orderData.qty && !validateOrderQuantity(orderData.qty.toString(), false)) {
+        return res.status(400).json({ message: "Invalid order quantity" });
+      }
+
+      // Check market hours
+      const clock = await alpaca.getClock();
+      if (!isMarketOpen(clock) && !req.body.extended_hours) {
+        return res.status(400).json({ 
+          message: "Market is currently closed. Enable extended hours trading to place orders outside market hours." 
+        });
+      }
+
+      // Validate buying power for buy orders
+      if (orderData.side === "buy") {
+        const account = await alpaca.getAccount();
+        let estimatedPrice: string;
+
+        if (orderData.type === "market" && !orderData.notional) {
+          // Fetch current market price for market orders
+          const apiKey = isPaper ? process.env.ALPACA_API_KEY_ID : process.env.ALPACA_LIVE_API_KEY_ID;
+          const apiSecret = isPaper ? process.env.ALPACA_API_SECRET_KEY : process.env.ALPACA_LIVE_API_SECRET_KEY;
+
+          if (!apiKey || !apiSecret) {
+            return res.status(503).json({ 
+              message: "Market data service unavailable. Cannot validate market order pricing." 
+            });
+          }
+
+          try {
+            const priceResponse = await fetch(
+              `https://data.alpaca.markets/v2/stocks/${orderData.symbol}/trades/latest`,
+              { 
+                headers: { 
+                  "APCA-API-KEY-ID": apiKey,
+                  "APCA-API-SECRET-KEY": apiSecret
+                } 
+              }
+            );
+
+            if (!priceResponse.ok) {
+              return res.status(400).json({ 
+                message: `Unable to fetch current price for ${orderData.symbol}: ${priceResponse.status} ${priceResponse.statusText}` 
+              });
+            }
+
+            const latestTrade = await priceResponse.json();
+            const rawPrice = latestTrade?.trade?.p;
+
+            // Treat null, undefined, or non-numeric prices as hard failures
+            if (rawPrice === null || rawPrice === undefined || typeof rawPrice !== 'number' && typeof rawPrice !== 'string') {
+              return res.status(400).json({ 
+                message: `No trade data available for ${orderData.symbol}. Symbol may be halted or market data unavailable. Please use a limit order instead.` 
+              });
+            }
+
+            estimatedPrice = rawPrice.toString();
+            const priceNum = parseFloat(estimatedPrice);
+
+            if (Number.isNaN(priceNum) || priceNum <= 0) {
+              return res.status(400).json({ 
+                message: `Invalid market price for ${orderData.symbol} (${estimatedPrice}). Please use a limit order instead.` 
+              });
+            }
+          } catch (e) {
+            console.error("Failed to fetch market price:", e);
+            return res.status(503).json({ 
+              message: "Market data service error. Cannot validate market order pricing." 
+            });
+          }
+        } else if (orderData.notional) {
+          // For notional orders, the notional amount IS the cost
+          const notionalCost = parseFloat(orderData.notional.toString());
+          if (!validateBuyingPower(orderData.side, notionalCost, account.buying_power)) {
+            return res.status(400).json({ 
+              message: "Insufficient buying power for this order" 
+            });
+          }
+          estimatedPrice = "0"; // Skip further validation
+        } else {
+          estimatedPrice = orderData.limitPrice || orderData.stopPrice || "0";
+          if (!estimatedPrice || parseFloat(estimatedPrice) <= 0) {
+            return res.status(400).json({ 
+              message: "Limit or stop orders must specify a valid price" 
+            });
+          }
+        }
+
+        if (estimatedPrice !== "0" && orderData.qty) {
+          const estimatedCost = calculateEstimatedCost(
+            orderData.side,
+            orderData.qty.toString(),
+            estimatedPrice
+          );
+
+          if (!validateBuyingPower(orderData.side, estimatedCost, account.buying_power)) {
+            return res.status(400).json({ 
+              message: "Insufficient buying power for this order" 
+            });
+          }
+        }
+      }
+
+      // Place order with Alpaca
+      const alpacaOrder = await alpaca.createOrder({
+        symbol: orderData.symbol,
+        qty: orderData.qty?.toString(),
+        notional: orderData.notional?.toString(),
+        side: orderData.side,
+        type: orderData.type,
+        time_in_force: orderData.timeInForce,
+        limit_price: orderData.limitPrice || undefined,
+        stop_price: orderData.stopPrice || undefined,
+        extended_hours: req.body.extended_hours || false,
+      });
+
+      // Store order in database
+      const order = await storage.createOrder({
+        ...orderData,
+        alpacaOrderId: alpacaOrder.id,
+        status: alpacaOrder.status,
+        submittedAt: new Date(alpacaOrder.submitted_at),
+      });
 
       // Create activity record
       await storage.createActivity({
@@ -136,9 +374,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         type: "trade",
         symbol: order.symbol,
         qty: order.qty?.toString(),
-        price: order.limitPrice || "0",
+        price: order.limitPrice || order.stopPrice || "0",
         side: order.side,
-        description: `${order.side === "buy" ? "Bought" : "Sold"} ${order.qty} shares of ${order.symbol}`,
+        description: `Placed ${order.type} ${order.side} order for ${order.qty || order.notional} of ${order.symbol}`,
       });
 
       res.json(order);
@@ -159,9 +397,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Order not found" });
       }
 
+      const profile = await storage.getBrokerageProfile(userId);
+      const isPaper = profile?.mode === "PAPER";
+      const alpaca = createAlpacaClient(isPaper);
+
+      if (!alpaca || !order.alpacaOrderId) {
+        // Fallback to database-only cancellation
+        await storage.updateOrder(orderId, {
+          status: "canceled",
+          canceledAt: new Date(),
+        });
+        return res.json({ success: true });
+      }
+
+      // Cancel order with Alpaca
+      await alpaca.cancelOrder(order.alpacaOrderId);
+
+      // Update database
       await storage.updateOrder(orderId, {
         status: "canceled",
         canceledAt: new Date(),
+      });
+
+      // Create activity record
+      await storage.createActivity({
+        userId,
+        type: "account",
+        symbol: order.symbol,
+        description: `Canceled ${order.type} ${order.side} order for ${order.qty || order.notional} of ${order.symbol}`,
       });
 
       res.json({ success: true });

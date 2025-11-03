@@ -51,7 +51,9 @@ export interface IStorage {
   // Order operations
   getOrders(userId: string): Promise<Order[]>;
   getOrder(id: number): Promise<Order | undefined>;
+  getOrderByAlpacaId(alpacaOrderId: string): Promise<Order | undefined>;
   createOrder(order: InsertOrder): Promise<Order>;
+  upsertOrder(order: InsertOrder): Promise<Order>;
   updateOrder(id: number, data: Partial<Order>): Promise<Order>;
   deleteOrder(id: number): Promise<void>;
 
@@ -204,7 +206,33 @@ export class DatabaseStorage implements IStorage {
     return order;
   }
 
+  async getOrderByAlpacaId(alpacaOrderId: string): Promise<Order | undefined> {
+    const [order] = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.alpacaOrderId, alpacaOrderId));
+    return order;
+  }
+
   async createOrder(orderData: InsertOrder): Promise<Order> {
+    const [order] = await db.insert(orders).values(orderData).returning();
+    return order;
+  }
+
+  async upsertOrder(orderData: InsertOrder): Promise<Order> {
+    if (orderData.alpacaOrderId) {
+      const existing = await this.getOrderByAlpacaId(orderData.alpacaOrderId);
+      
+      if (existing) {
+        const [order] = await db
+          .update(orders)
+          .set({ ...orderData, updatedAt: new Date() })
+          .where(eq(orders.alpacaOrderId, orderData.alpacaOrderId))
+          .returning();
+        return order;
+      }
+    }
+
     const [order] = await db.insert(orders).values(orderData).returning();
     return order;
   }
